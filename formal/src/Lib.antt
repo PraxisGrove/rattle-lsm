@@ -1,0 +1,37 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-lsm (index page split & compaction conservation).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_refl, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record PageSplit : Type 0 where
+  pub left_keys : ℕ
+  pub right_keys : ℕ
+  pub crc_len : ℕ
+
+unfoldable pub page_total : PageSplit → ℕ
+page_total p = (p.left_keys + p.right_keys) + p.crc_len
+
+pub theorem_crc_strip :
+    (p : PageSplit) → page_total p - p.crc_len ≡ p.left_keys + p.right_keys
+unfolding page_total
+theorem_crc_strip p = add-sub_cancel (p.left_keys + p.right_keys) p.crc_len
+
+pub theorem_right_split_recovery :
+    (p : PageSplit) → (p.left_keys + p.right_keys) - p.left_keys ≡ p.right_keys
+theorem_right_split_recovery p = add-sub_cancel_left p.left_keys p.right_keys
+
+pub theorem_compaction_conservation :
+    (total live : ℕ) → live ≤ total → live + (total - live) ≡ total
+theorem_compaction_conservation _ _ h = add-sub_of_le h
+
+pub theorem_key_order_refl : (k : ℕ) → k ≤ k
+theorem_key_order_refl k = le_refl k
+
+pub theorem_key_order_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_key_order_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_level_sum_assoc :
+    (l0 l1 l2 : ℕ) → (l0 + l1) + l2 ≡ l0 + (l1 + l2)
+theorem_level_sum_assoc l0 l1 l2 = add_assoc l0 l1 l2

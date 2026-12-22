@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-lsm`: Pure-Rattle Log-Structured Merge-Tree (`LSM-Tree`) Storage Engine.
+//!
+//! Layers an in-memory sorted `MemTable`, `rattle-wal` CRC32C write-ahead log crash recovery,
+//! immutable `rattle-sstable` flushed runs, tombstone deletion shadowing, leveled compaction,
+//! and unified sorted range scans.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_sstable::{SstBuilder, SstError, SstReader};
+use rattle_wal::{WalError, WalRecord, encode_record, replay_bytes};
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+const WAL_OP_PUT: u16 = 1;
+const WAL_OP_DEL: u16 = 2;
+const TAG_VALUE: u8 = 1;
+const TAG_TOMBSTONE: u8 = 0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LsmError {
+    Sst(SstError),
+    Wal(WalError),
+    CorruptEntry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MemValue {
+    Put(Vec<u8>),
+    Tombstone,
+}
+
+/// Pure-Rattle LSM-Tree combining MemTable + WAL + immutable SSTable runs + compaction.
+pub struct LsmTree {
+    memtable: BTreeMap<Vec<u8>, MemValue>,
+    memtable_bytes: usize,
+    memtable_flush_threshold: usize,
+    /// Immutable SSTable runs ordered oldest -> newest (lookups search newest first).
+    sstables: Vec<SstReader>,
+    wal_buf: Vec<u8>,
+    wal_seq: u64,
+}
+
+impl LsmTree {
+    pub fn new(memtable_flush_threshold: usize) -> LsmTree {
+        LsmTree {
+            memtable: BTreeMap::new(),
+            memtable_bytes: 0,
+            memtable_flush_threshold: memtable_flush_threshold.max(128),
+            sstables: Vec::new(),
+            wal_buf: Vec::new(),
+            wal_seq: 1,
+        }
+    }
+
+    pub fn sstable_count(&self) -> usize {
+        self.sstables.len()
+    }
+
+    pub fn wal_bytes(&self) -> &[u8] {
+        &self.wal_buf
+    }
+
+    /// Inserts or updates `key -> value`, appending to the CRC32C WAL and auto-flushing if full.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), LsmError> {
+        let mut payload = Vec::with_capacity(4 + key.len() + value.len());
+        payload.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        payload.extend_from_slice(key);
+        payload.extend_from_slice(value);
+        encode_record(self.wal_seq, WAL_OP_PUT, 0, &payload, &mut self.wal_buf)
+            .map_err(LsmError::Wal)?;
+        self.wal_seq += 1;
+
+        self.memtable_bytes += key.len() + value.len() + 1;
+        self.memtable.insert(key.to_vec(), MemValue::Put(value.to_vec()));
+        if self.memtable_bytes >= self.memtable_flush_threshold {
+            self.flush_memtable()?;
+        }
+        Ok(())
+    }
+
+    /// Writes a tombstone for `key`, shadowing any older value in immutable SSTables.
+    pub fn delete(&mut self, key: &[u8]) -> Result<(), LsmError> {
+        encode_record(self.wal_seq, WAL_OP_DEL, 0, key, &mut self.wal_buf).map_err(LsmError::Wal)?;
+        self.wal_seq += 1;
+
+        self.memtable_bytes += key.len() + 1;
+        self.memtable.insert(key.to_vec(), MemValue::Tombstone);
+        if self.memtable_bytes >= self.memtable_flush_threshold {
+            self.flush_memtable()?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the active MemTable into a brand-new immutable CRC32C-checked SSTable run.
+    pub fn flush_memtable(&mut self) -> Result<bool, LsmError> {
+        if self.memtable.is_empty() {
+            return Ok(false);
+        }
+        let mut builder = SstBuilder::new(512, 4);
+        for (k, mv) in &self.memtable {
+            let mut enc = Vec::new();
+            match mv {
+                MemValue::Put(v) => {
+                    enc.push(TAG_VALUE);
+                    enc.extend_from_slice(v);
+                }
+                MemValue::Tombstone => {
+                    enc.push(TAG_TOMBSTONE);
+                }
+            }
+            builder.add(k, &enc).map_err(LsmError::Sst)?;
+        }
+        let raw = builder.finish();
+        let reader = SstReader::open(raw).map_err(LsmError::Sst)?;
+        self.sstables.push(reader);
+        self.memtable.clear();
+        self.memtable_bytes = 0;
+        Ok(true)
+    }
+
+    /// Point lookup checking MemTable first, then immutable SSTables newest -> oldest.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, LsmError> {
+        if let Some(mv) = self.memtable.get(key) {
+            return Ok(match mv {
+                MemValue::Put(v) => Some(v.clone()),
+                MemValue::Tombstone => None,
+            });
+        }
+        for sst in self.sstables.iter().rev() {
+            if !sst.may_contain(key) {
+                continue;
+            }
+            if let Some(encoded) = sst.get(key).map_err(LsmError::Sst)? {
+                return decode_tagged(&encoded);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Merged sorted range scan `[start_inclusive, end_exclusive)` honoring newest writes and tombstones.
+    pub fn scan_range(
+        &self,
+        start_inclusive: &[u8],
+        end_exclusive: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, LsmError> {
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        // Oldest SSTables first, then newer SSTables overwrite, then MemTable overwrites last.
+        for sst in &self.sstables {
+            let entries = sst
+                .scan_range(start_inclusive, end_exclusive)
+                .map_err(LsmError::Sst)?;
+            for (k, raw_v) in entries {
+                merged.insert(k, decode_tagged(&raw_v)?);
+            }
+        }
+        for (k, mv) in &self.memtable {
+            if k.as_slice() >= start_inclusive && k.as_slice() < end_exclusive {
+                let val = match mv {
+                    MemValue::Put(v) => Some(v.clone()),
+                    MemValue::Tombstone => None,
+                };
+                merged.insert(k.clone(), val);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .filter_map(|(k, v_opt)| v_opt.map(|v| (k, v)))
+            .collect())
+    }
+
+    /// Full compaction: merges all SSTable runs into one clean base SSTable and drops all tombstones.
+    pub fn compact_all(&mut self) -> Result<usize, LsmError> {
+        self.flush_memtable()?;
+        if self.sstables.len() <= 1 {
+            return Ok(self.sstables.len());
+        }
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for sst in &self.sstables {
+            let entries = sst.scan_range(b"", &[0xFF; 64]).map_err(LsmError::Sst)?;
+            for (k, raw_v) in entries {
+                merged.insert(k, decode_tagged(&raw_v)?);
+            }
+        }
+        let mut builder = SstBuilder::new(512, 4);
+        let mut live_count = 0usize;
+        for (k, v_opt) in merged {
+            if let Some(v) = v_opt {
+                let mut enc = Vec::with_capacity(1 + v.len());
+                enc.push(TAG_VALUE);
+                enc.extend_from_slice(&v);
+                builder.add(&k, &enc).map_err(LsmError::Sst)?;
+                live_count += 1;
+            }
+        }
+        let compacted = SstReader::open(builder.finish()).map_err(LsmError::Sst)?;
+        self.sstables.clear();
+        if live_count > 0 {
+            self.sstables.push(compacted);
+        }
+        Ok(live_count)
+    }
+
+    /// Reconstructs an `LsmTree` deterministically from a `rattle-wal` byte stream after crash.
+    pub fn recover_from_wal(
+        wal_bytes: &[u8],
+        memtable_flush_threshold: usize,
+    ) -> Result<LsmTree, LsmError> {
+        let mut tree = LsmTree::new(memtable_flush_threshold);
+        let mut recs: Vec<WalRecord> = Vec::new();
+        replay_bytes(wal_bytes, &mut recs).map_err(LsmError::Wal)?;
+        for rec in recs {
+            match rec.record_kind {
+                WAL_OP_PUT => {
+                    if rec.payload.len() < 4 {
+                        return Err(LsmError::CorruptEntry);
+                    }
+                    let klen = u32::from_be_bytes([
+                        rec.payload[0],
+                        rec.payload[1],
+                        rec.payload[2],
+                        rec.payload[3],
+                    ]) as usize;
+                    if 4 + klen > rec.payload.len() {
+                        return Err(LsmError::CorruptEntry);
+                    }
+                    let k = &rec.payload[4..4 + klen];
+                    let v = &rec.payload[4 + klen..];
+                    tree.put(k, v)?;
+                }
+                WAL_OP_DEL => {
+                    tree.delete(&rec.payload)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(tree)
+    }
+}
+
+fn decode_tagged(raw: &[u8]) -> Result<Option<Vec<u8>>, LsmError> {
+    if raw.is_empty() {
+        return Err(LsmError::CorruptEntry);
+    }
+    match raw[0] {
+        TAG_VALUE => Ok(Some(raw[1..].to_vec())),
+        TAG_TOMBSTONE => Ok(None),
+        _ => Err(LsmError::CorruptEntry),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsm_autoflush_tombstone_shadowing_compaction_and_wal_recovery() {
+        let mut lsm = LsmTree::new(200);
+        for i in 0u32..40 {
+            let k = format!("key:{:04}", i);
+            let v = format!("val_v1_{:04}", i);
+            lsm.put(k.as_bytes(), v.as_bytes()).unwrap();
+        }
+        assert!(lsm.sstable_count() >= 2);
+
+        // Overwrite and delete keys across newer MemTable/SSTable runs
+        lsm.put(b"key:0005", b"val_v2_updated").unwrap();
+        lsm.delete(b"key:0010").unwrap();
+        assert_eq!(lsm.get(b"key:0005").unwrap(), Some(b"val_v2_updated".to_vec()));
+        assert_eq!(lsm.get(b"key:0010").unwrap(), None);
+
+        let range = lsm.scan_range(b"key:0008", b"key:0013").unwrap();
+        assert_eq!(range.len(), 4); // 0008, 0009, 0011, 0012 (0010 tombstoned!)
+
+        // Compact all runs into 1 clean SSTable without tombstones
+        let live = lsm.compact_all().unwrap();
+        assert_eq!(live, 39);
+        assert_eq!(lsm.sstable_count(), 1);
+        assert_eq!(lsm.get(b"key:0005").unwrap(), Some(b"val_v2_updated".to_vec()));
+        assert_eq!(lsm.get(b"key:0010").unwrap(), None);
+
+        // Recover full state from WAL alone
+        let recovered = LsmTree::recover_from_wal(lsm.wal_bytes(), 256).unwrap();
+        assert_eq!(recovered.get(b"key:0005").unwrap(), Some(b"val_v2_updated".to_vec()));
+        assert_eq!(recovered.get(b"key:0010").unwrap(), None);
+        assert_eq!(recovered.get(b"key:0039").unwrap(), Some(b"val_v1_0039".to_vec()));
+    }
+}

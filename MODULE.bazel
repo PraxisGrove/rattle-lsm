@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-lsm: Pure-Rattle extended standard library package."""
+
+module(
+    name = "rattle_lsm",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_sstable", version = "0.1.0")
+bazel_dep(name = "rattle_wal", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_sstable",
+    commit = "d50eae5b59b3be7cf6801a570ab25e9497cabdfb",
+    remote = "https://github.com/PraxisGrove/rattle-sstable.git",
+)
+
+git_override(
+    module_name = "rattle_wal",
+    commit = "43ec30ab9fd3e8312b605bb4145f2b6f36506b7f",
+    remote = "https://github.com/PraxisGrove/rattle-wal.git",
+)
